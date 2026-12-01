@@ -185,6 +185,49 @@ function makeRepo(state: State): MatchRepo {
           settled_date: p.settled_date,
         }));
     },
+    async listUnsettledPositions(accountId) {
+      return Array.from(state.positions.entries())
+        .filter(([, p]) => p.qty > 0 && p.settled_date === '')
+        .map(([k, p]) => ({
+          symbol: k.split(':')[1],
+          symbol_name: p.symbol_name,
+          qty: p.qty,
+          available_qty: p.available_qty,
+          frozen_qty: p.frozen_qty,
+          avg_cost: p.avg_cost,
+          settled_date: p.settled_date,
+        }));
+    },
+    async getBuyTradeSummary(accountId, symbol, dayStartIso) {
+      const buys = state.trades.filter(
+        (t) => t.account_id === accountId && t.symbol === symbol && t.side === 'buy',
+      );
+      const todayQty = buys
+        .filter((t) => t.traded_at >= dayStartIso)
+        .reduce((sum, t) => sum + t.quantity, 0);
+      let lastTradedAt: string | null = null;
+      for (const t of buys) {
+        if (lastTradedAt === null || t.traded_at > lastTradedAt) {
+          lastTradedAt = t.traded_at;
+        }
+      }
+      return { todayQty, lastTradedAt };
+    },
+    async markPositionSettled(p) {
+      const k = key(p.accountId, p.symbol);
+      const cur = state.positions.get(k);
+      if (
+        !cur ||
+        cur.qty <= 0 ||
+        cur.qty !== p.expectedQty ||
+        cur.frozen_qty !== p.expectedFrozenQty ||
+        cur.settled_date !== p.expectedSettledDate
+      ) {
+        return false;
+      }
+      state.positions.set(k, { ...cur, available_qty: p.availableQty, settled_date: p.settledDate });
+      return true;
+    },
   };
 }
 

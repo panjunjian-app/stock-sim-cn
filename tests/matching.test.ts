@@ -152,7 +152,7 @@ function makeRepo(state: MockState): MatchRepo {
     },
     async listPositionsBelowSettle(accountId, today) {
       void accountId;
-      // 与 D1 版条件保持一致：排除当日买入（settled_date = ''），仅结算日早于今日才可解锁
+      // 与 D1 版条件保持一致：仅结算日早于今日的持仓进入常规日切路径
       return Array.from(state.positions.entries())
         .filter(([, p]) => p.qty > 0 && p.settled_date !== '' && p.settled_date < today)
         .map(([k, p]) => ({
@@ -164,6 +164,52 @@ function makeRepo(state: MockState): MatchRepo {
           avg_cost: p.avg_cost,
           settled_date: p.settled_date,
         }));
+    },
+    async listUnsettledPositions(accountId) {
+      // 与 D1 版条件一致：settled_date = '' 的存量死锁数据（qty > 0）
+      return Array.from(state.positions.entries())
+        .filter(([, p]) => p.qty > 0 && p.settled_date === '')
+        .map(([k, p]) => ({
+          symbol: k.split(':')[1],
+          symbol_name: p.symbol_name,
+          qty: p.qty,
+          available_qty: p.available_qty,
+          frozen_qty: p.frozen_qty,
+          avg_cost: p.avg_cost,
+          settled_date: p.settled_date,
+        }));
+    },
+    async getBuyTradeSummary(accountId, symbol, dayStartIso) {
+      // 与 D1 版语义一致：traded_at 为 TEXT ISO，按字符串比较（绑定参数也是 ISO 字符串）
+      const buys = state.trades.filter(
+        (t) => t.account_id === accountId && t.symbol === symbol && t.side === 'buy',
+      );
+      const todayQty = buys
+        .filter((t) => t.traded_at >= dayStartIso)
+        .reduce((sum, t) => sum + t.quantity, 0);
+      let lastTradedAt: string | null = null;
+      for (const t of buys) {
+        if (lastTradedAt === null || t.traded_at > lastTradedAt) {
+          lastTradedAt = t.traded_at;
+        }
+      }
+      return { todayQty, lastTradedAt };
+    },
+    async markPositionSettled(p) {
+      // 与 D1 条件更新语义一致：行状态（qty / frozen / settled_date）未变才写入
+      const k = posKey(p.accountId, p.symbol);
+      const cur = state.positions.get(k);
+      if (
+        !cur ||
+        cur.qty <= 0 ||
+        cur.qty !== p.expectedQty ||
+        cur.frozen_qty !== p.expectedFrozenQty ||
+        cur.settled_date !== p.expectedSettledDate
+      ) {
+        return false;
+      }
+      state.positions.set(k, { ...cur, available_qty: p.availableQty, settled_date: p.settledDate });
+      return true;
     },
   };
 }
@@ -648,3 +694,244 @@ describe('原子冻结与乐观锁（Bug#4）', () => {
     await expect(cancelOrder(repo, order.id)).rejects.toMatchObject({ code: 3007 });
   });
 });
+
+// ---------------- 回归：T+1 日切死锁（settled_date='' 新建仓永久不可卖） ----------------
+//
+// 线上事故：买入建仓写 settled_date = ''，而日切候选查询又显式排除 ''，两者叠加后
+// '' 再也没有任何路径变回日期 → 持仓永久 available_qty = 0（用户 6 个交易日卖不出）。
+// 本组用例锁定修复口径：①源头写今日日期键 ②日切解锁口径 = qty − frozen − 今日买入量
+// ③存量 '' 以 trades 买入证据兜底 ④绝不重开 T+0 漏洞 ⑤重复日切幂等。
+// 全部使用固定时间戳，不依赖执行当天是否为交易日。
+
+const KEY = `${ACCOUNT_ID}:sh600519`;
+const DAY1 = TRADING_NOW; // 2026-11-03（周二）10:00 北京
+const DAY2 = beijingToTs('2026-11-04', '10:00'); // 2026-11-04（周三）10:00 北京
+const isoOf = (ts: number): string => new Date(ts).toISOString();
+
+/** 补一条历史买入成交（模拟 trades 表的既有记录，用于存量 '' 持仓的判定证据） */
+function seedBuyTrade(tradedTs: number, qty: number): void {
+  state.trades.push({
+    id: state.nextTradeId++,
+    order_id: 900,
+    account_id: ACCOUNT_ID,
+    user_id: USER_ID,
+    symbol: 'sh600519',
+    symbol_name: '贵州茅台',
+    side: 'buy',
+    price: toCents('1685.00'),
+    quantity: qty,
+    amount: qty * toCents('1685.00'),
+    fee_commission: 500,
+    fee_stamp: 0,
+    fee_transfer: Math.ceil((qty * toCents('1685.00')) / 100000),
+    net_amount: -(qty * toCents('1685.00') + 500),
+    traded_at: isoOf(tradedTs),
+  });
+}
+
+/** 走真实成交结算路径建仓（注入固定时间戳） */
+async function buyThroughTrade(quantity: number, now: number): Promise<void> {
+  const price = toCents('1685.00');
+  const order = makeOrder({ quantity, price, frozen_cash: 0 });
+  state.orders.set(order.id, order);
+  await applyTrade(repo, order, price, now);
+}
+
+describe('T+1 日切死锁修复：新建仓 settled_date 写今日日期键', () => {
+  it('①新建仓当日：settled_date=今日、available=0，同日卖出被拒（T+1 语义不变）', async () => {
+    await buyThroughTrade(100, DAY1);
+    const pos = state.positions.get(KEY)!;
+    expect(pos.settled_date).toBe('2026-11-03'); // 不再写 ''
+    expect(pos.qty).toBe(100);
+    expect(pos.available_qty).toBe(0); // 当日不可卖
+
+    // 同日日切：today 不 < today → 不解锁
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-03');
+    expect(state.positions.get(KEY)!.available_qty).toBe(0);
+    expect(state.positions.get(KEY)!.settled_date).toBe('2026-11-03');
+
+    // 同日卖出必须被拒
+    const sell = await submitOrder(
+      repo,
+      marketOf(1685),
+      { accountId: ACCOUNT_ID, userId: USER_ID, symbol: 'sh600519', side: 'sell', orderType: 'market', price: null, quantity: 100 },
+      DAY1,
+    );
+    expect(sell.order.status).toBe('rejected');
+    expect(sell.order.reject_reason).toBe('可卖数量不足');
+    expect(sell.matched).toBe(false);
+  });
+
+  it('②同一持仓「次日」日切后 available=qty、settled_date=today，且能正常卖出', async () => {
+    await buyThroughTrade(100, DAY1);
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-04');
+    const pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(100);
+    expect(pos.settled_date).toBe('2026-11-04');
+
+    // 次日卖出成功（端到端：日切解锁后可卖）
+    const sell = await submitOrder(
+      repo,
+      marketOf(1685),
+      { accountId: ACCOUNT_ID, userId: USER_ID, symbol: 'sh600519', side: 'sell', orderType: 'market', price: null, quantity: 100 },
+      DAY2,
+    );
+    expect(sell.order.status).toBe('filled');
+    expect(sell.matched).toBe(true);
+    expect(state.positions.get(KEY)!.qty).toBe(0);
+  });
+});
+
+describe('T+1 日切死锁修复：存量 settled_date="" 自愈', () => {
+  it('③存量 "" 且买入在昨日 → 日切解锁（available=qty，settled_date=today）', async () => {
+    state.positions.set(KEY, {
+      symbol_name: '贵州茅台',
+      qty: 100,
+      available_qty: 0,
+      frozen_qty: 0,
+      avg_cost: toCents('1685.00'),
+      settled_date: '',
+    });
+    seedBuyTrade(beijingToTs('2026-11-02', '10:00'), 100); // 昨日买入
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-03');
+    const pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(100);
+    expect(pos.settled_date).toBe('2026-11-03');
+  });
+
+  it('④存量 "" 且今日有买入成交 → 日切不解锁（不重开 T+0）', async () => {
+    state.positions.set(KEY, {
+      symbol_name: '贵州茅台',
+      qty: 100,
+      available_qty: 0,
+      frozen_qty: 0,
+      avg_cost: toCents('1685.00'),
+      settled_date: '',
+    });
+    seedBuyTrade(DAY1, 100); // 今日买入
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-03');
+    const pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(0);
+    expect(pos.settled_date).toBe('');
+  });
+
+  it('⑥重复日切幂等：available 不会被二次累加、永不超过 qty', async () => {
+    state.positions.set(KEY, {
+      symbol_name: '贵州茅台',
+      qty: 100,
+      available_qty: 0,
+      frozen_qty: 0,
+      avg_cost: toCents('1685.00'),
+      settled_date: '',
+    });
+    seedBuyTrade(beijingToTs('2026-11-02', '10:00'), 100);
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-03');
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-03');
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-04');
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-04');
+    const pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(100); // 100，不是 200/400
+    expect(pos.available_qty).toBeLessThanOrEqual(pos.qty);
+    expect(pos.settled_date).toBe('2026-11-04');
+  });
+});
+
+describe('T+1 日切死锁修复：老仓当日加仓不产生 T+0 可卖', () => {  it('⑤老仓 available=qty 当日加仓 500 → 日切后 available 仍为老仓数量，次日前才全部解锁', async () => {
+    state.positions.set(KEY, {
+      symbol_name: '贵州茅台',
+      qty: 1000,
+      available_qty: 1000,
+      frozen_qty: 0,
+      avg_cost: toCents('1600.00'),
+      settled_date: '2026-11-02', // 已解锁的老仓
+    });
+    await buyThroughTrade(500, DAY1); // 当日加仓 500
+    let pos = state.positions.get(KEY)!;
+    expect(pos.qty).toBe(1500);
+    expect(pos.available_qty).toBe(1000); // 当日加仓不增加可卖
+    expect(pos.settled_date).toBe('2026-11-02'); // 加仓不改写结算日期（否则老仓会重新锁死）
+
+    // 当日日切：候选（settled_date < today），但必须扣掉今日买入量 500
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-03');
+    pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(1000); // 严格等于老仓数量，不含当日 500
+    expect(pos.settled_date).toBe('2026-11-03');
+
+    // 第三个交易日：当日买入部分也过了 T+1 → 全部可卖
+    await settlePositions(repo, ACCOUNT_ID, '2026-11-05');
+    pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(1500);
+    expect(pos.settled_date).toBe('2026-11-05');
+  });
+
+  it('⑤b 老仓当日加仓后，当日卖出只能卖老仓部分', async () => {
+    state.positions.set(KEY, {
+      symbol_name: '贵州茅台',
+      qty: 1000,
+      available_qty: 1000,
+      frozen_qty: 0,
+      avg_cost: toCents('1600.00'),
+      settled_date: '2026-11-02',
+    });
+    await buyThroughTrade(500, DAY1);
+    // 卖 1200 > 可卖 1000 → 拒绝
+    const reject = await submitOrder(
+      repo,
+      marketOf(1685),
+      { accountId: ACCOUNT_ID, userId: USER_ID, symbol: 'sh600519', side: 'sell', orderType: 'market', price: null, quantity: 1200 },
+      DAY1,
+    );
+    expect(reject.order.status).toBe('rejected');
+    expect(reject.order.reject_reason).toBe('可卖数量不足');
+    // 卖 1000 = 可卖 1000 → 成交，当日 500 仍留在持仓里
+    const ok2 = await submitOrder(
+      repo,
+      marketOf(1685),
+      { accountId: ACCOUNT_ID, userId: USER_ID, symbol: 'sh600519', side: 'sell', orderType: 'market', price: null, quantity: 1000 },
+      DAY1,
+    );
+    expect(ok2.order.status).toBe('filled');
+    const pos = state.positions.get(KEY)!;
+    expect(pos.qty).toBe(500);
+    expect(pos.available_qty).toBe(0);
+  });
+});
+
+describe('T+1 日切死锁修复：日切落库为条件更新（并发安全）', () => {
+  it('⑦日切读取后持仓被并发冻结 → 条件更新落败，不覆盖新冻结、不误抬可卖', async () => {
+    state.positions.set(KEY, {
+      symbol_name: '贵州茅台',
+      qty: 200,
+      available_qty: 0,
+      frozen_qty: 0,
+      avg_cost: toCents('1685.00'),
+      settled_date: '2026-11-02',
+    });
+    // 模拟「日切读到 frozen_qty=0 之后，另一请求把 200 股全部冻结」
+    const ok = await repo.markPositionSettled({
+      accountId: ACCOUNT_ID,
+      symbol: 'sh600519',
+      expectedQty: 200,
+      expectedFrozenQty: 0,
+      expectedSettledDate: '2026-11-02',
+      availableQty: 200,
+      settledDate: '2026-11-03',
+    });
+    expect(ok).toBe(true);
+    // 再以「过期的读取快照」写入：行已变（settled_date 变了）→ 必须落败
+    const stale = await repo.markPositionSettled({
+      accountId: ACCOUNT_ID,
+      symbol: 'sh600519',
+      expectedQty: 200,
+      expectedFrozenQty: 100,
+      expectedSettledDate: '2026-11-02',
+      availableQty: 200,
+      settledDate: '2026-11-03',
+    });
+    expect(stale).toBe(false);
+    const pos = state.positions.get(KEY)!;
+    expect(pos.available_qty).toBe(200);
+    expect(pos.settled_date).toBe('2026-11-03');
+  });
+});
+

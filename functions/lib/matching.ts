@@ -8,7 +8,7 @@
  */
 import { calcBuyFreeze, calcFees, buyNetAmount, sellNetAmount, DAILY_ORDER_LIMIT } from '../../shared/fees';
 import { ORDER_EXPIRED_REASON } from '../../shared/order-expiry';
-import { beijingDateKey, isInTradingHours, isTradingDayTs } from '../../shared/trading-calendar';
+import { beijingDateKey, beijingToTs, isInTradingHours, isTradingDay } from '../../shared/trading-calendar';
 import { checkLimitPrice, isStName, priceLimitRange } from '../../shared/validate';
 import type { Cents, Quote, Side, Symbol as StockSymbol } from '../../shared/types';
 import type { D1Database } from './env';
@@ -140,19 +140,56 @@ export interface MatchRepo {
   ): Promise<number>;
   /** 当日（北京时间）该账户委托数（含废单），防刷用 */
   countOrdersToday(accountId: number, dayStartIso: string): Promise<number>;
-  /** 日切候选：settled_date 非空且 < today 的持仓（T+1 解锁）；'' = 当日买入未到 T+1，不候选 */
-  listPositionsBelowSettle(
-    accountId: number,
-    today: string,
-  ): Promise<Array<{
+  /** 日切候选（常规）：settled_date 非空且 < today 的持仓（T+1 解锁） */
+  listPositionsBelowSettle(accountId: number, today: string): Promise<SettleCandidateRow[]>;
+  /**
+   * 日切候选（历史死锁数据）：settled_date = '' 的持仓。
+   * 旧版本买入建仓会写 ''，而候选查询又显式排除 ''，导致这些持仓永远无法解锁（永久不可卖）。
+   * 新版建仓已改写今日日期键，'' 只可能来自存量数据；本方法把它们交给 settlePositions 判定转正。
+   */
+  listUnsettledPositions(accountId: number): Promise<SettleCandidateRow[]>;
+  /**
+   * 该标的买入成交汇总（日切用）：
+   * - todayQty：今日（北京日）买入股数——日切时必须继续锁住，避免把当日买入抬成可卖（T+0）
+   * - lastTradedAt：最近一次买入成交时间（ISO UTC 文本）；无买入成交为 null
+   * ⚠️ dayStartIso 必须绑 ISO 字符串：trades.traded_at 是 TEXT 列，绑数字毫秒会因 TEXT 亲和
+   *    转成数字字符串做字典序比较而恒真（返回全历史数据）。
+   */
+  getBuyTradeSummary(accountId: number, symbol: StockSymbol, dayStartIso: string): Promise<BuyTradeSummary>;
+  /**
+   * 日切落库（条件更新）：仅当持仓行仍是日切**读到时的状态**（qty / frozen_qty / settled_date 都未变）
+   * 才写入 available_qty 与 settled_date，返回是否写入成功。
+   *
+   * 用条件更新而非 upsertPosition（整行读改写），是因为日切现在也会在卖出/下单路径上并发触发：
+   * 整行覆盖会把「日切读完之后才冻结的股数」抹掉，导致同一批股可被重复卖出（数据错乱）。
+   * 并发落败时直接跳过——日切幂等，下次 tick 会重新计算。
+   */
+  markPositionSettled(p: {
+    accountId: number;
     symbol: StockSymbol;
-    symbol_name: string;
-    qty: number;
-    available_qty: number;
-    frozen_qty: number;
-    avg_cost: number;
-    settled_date: string;
-  }>>;
+    expectedQty: number;
+    expectedFrozenQty: number;
+    expectedSettledDate: string;
+    availableQty: number;
+    settledDate: string;
+  }): Promise<boolean>;
+}
+
+/** 日切候选行（positions 表子集） */
+export interface SettleCandidateRow {
+  symbol: StockSymbol;
+  symbol_name: string;
+  qty: number;
+  available_qty: number;
+  frozen_qty: number;
+  avg_cost: number;
+  settled_date: string;
+}
+
+/** 单标的买入成交汇总（见 MatchRepo.getBuyTradeSummary） */
+export interface BuyTradeSummary {
+  todayQty: number;
+  lastTradedAt: string | null;
 }
 
 export interface MarketQuerier {
@@ -388,21 +425,51 @@ export function createD1Repo(db: D1Database): MatchRepo {
       return r?.c ?? 0;
     },
     async listPositionsBelowSettle(accountId, today) {
-      // settled_date = '' 表示「当日买入、T+1 未到」，绝不可作为日切候选（否则当日买入即刻解锁）；
-      // 仅结算日期早于今日交易日的持仓才可解锁
+      // 仅「结算日期早于今日交易日」的持仓进入常规日切路径。
+      // settled_date = '' 的存量数据不在此列，由 listUnsettledPositions 单独兜底（见 settlePositions）。
       const r = await db
         .prepare("SELECT * FROM positions WHERE account_id = ?1 AND qty > 0 AND settled_date != '' AND settled_date < ?2")
         .bind(accountId, today)
-        .all<{
-          symbol: StockSymbol;
-          symbol_name: string;
-          qty: number;
-          available_qty: number;
-          frozen_qty: number;
-          avg_cost: number;
-          settled_date: string;
-        }>();
+        .all<SettleCandidateRow>();
       return r.results ?? [];
+    },
+    async listUnsettledPositions(accountId) {
+      // 存量死锁数据：旧版本建仓写 ''，候选查询又排除 ''，两者叠加导致永久不可卖（本次修复的重点）
+      const r = await db
+        .prepare("SELECT * FROM positions WHERE account_id = ?1 AND qty > 0 AND settled_date = ''")
+        .bind(accountId)
+        .all<SettleCandidateRow>();
+      return r.results ?? [];
+    },
+    async getBuyTradeSummary(accountId, symbol, dayStartIso) {
+      // ⚠️ ?3 绑定 ISO 字符串（与 traded_at 同为 TEXT 列）；绑数字毫秒时间戳会因 TEXT 亲和恒真
+      const r = await db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN traded_at >= ?3 THEN quantity ELSE 0 END), 0) AS today_qty,
+                  MAX(traded_at) AS last_traded_at
+             FROM trades
+            WHERE account_id = ?1 AND symbol = ?2 AND side = 'buy'`,
+        )
+        .bind(accountId, symbol, dayStartIso)
+        .first<{ today_qty: number | null; last_traded_at: string | null }>();
+      return { todayQty: r?.today_qty ?? 0, lastTradedAt: r?.last_traded_at ?? null };
+    },
+    async markPositionSettled(p) {
+      // 条件更新（乐观锁）：qty / frozen_qty / settled_date 与读取时一致才写入，
+      // 避免整行覆盖并发成交或冻结造成的行变更（见 MatchRepo.markPositionSettled 注释）
+      const r = await db
+        .prepare(
+          `UPDATE positions
+              SET available_qty = ?5, settled_date = ?6, updated_at = ?7
+            WHERE account_id = ?1 AND symbol = ?2 AND qty = ?3 AND frozen_qty = ?4
+              AND settled_date = ?8 AND qty > 0`,
+        )
+        .bind(
+          p.accountId, p.symbol, p.expectedQty, p.expectedFrozenQty,
+          p.availableQty, p.settledDate, nowIso(), p.expectedSettledDate,
+        )
+        .run();
+      return (r.meta?.changes ?? 0) === 1;
     },
   };
 }
@@ -547,23 +614,66 @@ export async function expireStaleOrders(repo: MatchRepo, accountId: number, now:
   return expired;
 }
 
-/** T+1 日切：settled_date 非空且 < 今日交易日的持仓解锁为可卖（available = qty - frozen）
- *  当日买入 settled_date = ''（不可卖），下一个交易日由本函数解锁并写入 settledDate */
+/**
+ * T+1 日切：把「买入日已过」的持仓解锁为可卖，并写入今日结算日期。
+ *
+ * 候选有两类：
+ * 1. 常规：settled_date 非空且 < today（买入日已过 T+1）；
+ * 2. 存量死锁数据：settled_date = ''（旧版本建仓写入的空串，见下方「历史 '' 兜底」）。
+ *
+ * 解锁值恒等式：available = qty − frozen − 今日买入量。
+ * 减去「今日买入量」是 T+0 防线的关键：老仓当日加仓时 settled_date 仍是历史日期（不能被改写，
+ * 否则已解锁股会重新锁死），若直接写 qty − frozen 就会把当日新买的股一起抬成可卖（T+0 漏洞）。
+ *
+ * 幂等：解锁后 settled_date = today，不再是候选；重复调用不会把 available 累加超过 qty。
+ *
+ * 历史 '' 兜底：'' 既可能是「今天刚买的新仓」，也可能是「旧版本写坏的死仓」，仅凭字段无法区分。
+ * 因此以 trades 的买入成交为证据——只有最近一次买入成交的北京日**早于**今日才允许转正；
+ * 无任何买入成交记录（无法证明）则保持锁定，宁可不解锁也不制造 T+0。
+ *
+ * @param todayKey 可注入的北京日键（缺省取当前时间），便于单测脱离真实日历
+ */
 export async function settlePositions(repo: MatchRepo, accountId: number, todayKey?: string): Promise<void> {
   const today = todayKey ?? beijingDateKey();
-  if (!isTradingDayTs()) {
-    return; // 非交易日不日切
+  // 非交易日不日切：用注入的日期键判定（生产环境 today 来自 now，语义与真实时钟一致，
+  // 同时让单测不再依赖「执行当天是不是交易日」）
+  if (!isTradingDay(today)) {
+    return;
   }
-  const rows = await repo.listPositionsBelowSettle(accountId, today);
+  // 今日北京 00:00 对应的 UTC ISO 字符串（trades.traded_at 为 TEXT，必须绑同构字符串）
+  const dayStartIso = new Date(beijingToTs(today, '00:00')).toISOString();
+
+  const rows: SettleCandidateRow[] = [
+    ...(await repo.listPositionsBelowSettle(accountId, today)),
+    ...(await repo.listUnsettledPositions(accountId)),
+  ];
+
   for (const p of rows) {
-    await repo.upsertPosition({
+    const summary = await repo.getBuyTradeSummary(accountId, p.symbol, dayStartIso);
+    if (p.settled_date === '') {
+      // 存量 '' 兜底：需有「更早日期的买入成交」作为证据，证明该持仓早已过 T+1
+      if (!summary.lastTradedAt) {
+        continue; // 无买入成交记录：无法证明，保持锁定（不冒险解锁）
+      }
+      const lastTs = Date.parse(summary.lastTradedAt);
+      if (!Number.isFinite(lastTs)) {
+        continue; // 时间戳异常：宁可不解锁，也不误判为已过 T+1
+      }
+      if (beijingDateKey(lastTs) >= today) {
+        continue; // 最近买入就在今天 → 当日买入，T+1 未到
+      }
+    }
+    // 当日买入部分必须继续锁住（老仓当日加仓场景），且夹到 >= 0
+    const buyQtyToday = Math.max(summary.todayQty, 0);
+    const availableQty = Math.max(p.qty - p.frozen_qty - buyQtyToday, 0);
+    // 条件更新：若期间发生成交/冻结/其它日切，则本次跳过（幂等，下次重算）
+    await repo.markPositionSettled({
       accountId,
       symbol: p.symbol,
-      symbolName: p.symbol_name,
-      qty: p.qty,
-      availableQty: p.qty - p.frozen_qty,
-      frozenQty: p.frozen_qty,
-      avgCost: p.avg_cost,
+      expectedQty: p.qty,
+      expectedFrozenQty: p.frozen_qty,
+      expectedSettledDate: p.settled_date,
+      availableQty,
       settledDate: today,
     });
   }
@@ -574,8 +684,15 @@ export async function settlePositions(repo: MatchRepo, accountId: number, todayK
  * 可成交条件（§5.2）：行情可用且 price>0；市价单直接按最新价；
  * 限价买单 最新价 ≤ 限价；限价卖单 最新价 ≥ 限价；且未封板。
  * 成交后：写成交、更新委托/持仓/资金/流水。
+ *
+ * @param now 可注入的时间戳（缺省当前时间），透传给 applyTrade 决定持仓结算日期
  */
-export async function tryMatch(repo: MatchRepo, market: MarketQuerier, order: OrderRow): Promise<{ matched: boolean; trade?: TradeRow }> {
+export async function tryMatch(
+  repo: MatchRepo,
+  market: MarketQuerier,
+  order: OrderRow,
+  now: number = Date.now(),
+): Promise<{ matched: boolean; trade?: TradeRow }> {
   if (order.status !== 'pending' && order.status !== 'partial') {
     return { matched: false };
   }
@@ -589,7 +706,7 @@ export async function tryMatch(repo: MatchRepo, market: MarketQuerier, order: Or
   if (!quote || quote.price <= 0) {
     return { matched: false };
   }
-  await repo.updateOrder(order.id, { last_check_at: new Date().toISOString() });
+  await repo.updateOrder(order.id, { last_check_at: new Date(now).toISOString() });
 
   const { limitUp, limitDown } = priceLimitRange(quote.prevClose, isStName(quote.name));
 
@@ -609,7 +726,7 @@ export async function tryMatch(repo: MatchRepo, market: MarketQuerier, order: Or
     return { matched: false };
   }
   try {
-    const trade = await applyTrade(repo, order, fillPrice);
+    const trade = await applyTrade(repo, order, fillPrice, now);
     return { matched: true, trade };
   } catch (e) {
     // 并发下委托已被其他请求成交/撤销：保本单不重复结算
@@ -620,14 +737,30 @@ export async function tryMatch(repo: MatchRepo, market: MarketQuerier, order: Or
   }
 }
 
-/** 成交结算：写成交单 + 乐观锁完结委托 + 持仓 + 资金（多退少补，增量原子）+ 流水 */
-export async function applyTrade(repo: MatchRepo, order: OrderRow, fillPrice: Cents): Promise<TradeRow> {
+/**
+ * 成交结算：写成交单 + 乐观锁完结委托 + 持仓 + 资金（多退少补，增量原子）+ 流水
+ *
+ * T+1 写入规则（务必保持）：
+ * - 新建仓：settled_date 写**今日北京日键**。同日不会被日切命中（today 不 < today）→ 当日依然不可卖；
+ *   次日 settled_date < today 成为常规候选 → 正常解锁。
+ *   （历史 bug：此处写过 ''，而候选查询又排除 ''，'' 一旦写入就没有任何路径变回日期，持仓永久锁死。）
+ * - 已有持仓加仓：settled_date 保持原值不动。若改写成今日，会把已解锁的老仓重新锁住（available 不匹配）。
+ *   当日新买的部分由日切时的「available = qty − frozen − 今日买入量」保证继续锁定。
+ *
+ * @param now 可注入的时间戳（缺省当前时间），便于单测构造确定日期
+ */
+export async function applyTrade(
+  repo: MatchRepo,
+  order: OrderRow,
+  fillPrice: Cents,
+  now: number = Date.now(),
+): Promise<TradeRow> {
   const acc = await repo.getAccountCash(order.account_id);
   if (!acc) {
     throw new MatchError(4004, '账户不存在');
   }
-  const nowIso = new Date().toISOString();
-  const todayKey = beijingDateKey(Date.parse(nowIso));
+  const nowIso = new Date(now).toISOString();
+  const todayKey = beijingDateKey(now);
   const amount = fillPrice * order.quantity;
   const fees = calcFees(amount, order.side);
 
@@ -675,7 +808,8 @@ export async function applyTrade(repo: MatchRepo, order: OrderRow, fillPrice: Ce
           // 摊薄成本保留万分位精度（SQLite NUMERIC 亲和可存 REAL）：
           // 取整会导致 Σ(qty×avg_cost) 与净买入总额产生每股最多 0.5 分的累计偏差，账户级盈亏对不上账
           avgCost: Number((((pos?.avg_cost ?? 0) * oldQty + buyNetAmount(amount, fees)) / (oldQty + order.quantity)).toFixed(4)),
-          settledDate: pos?.settled_date ?? '',
+          // 新建仓 → 今日日期键（次日即可被日切解锁）；加仓 → 保留原结算日期（见上方 T+1 写入规则）
+          settledDate: pos?.settled_date ?? todayKey,
         }
       : {
           accountId: order.account_id,
@@ -822,11 +956,14 @@ export async function submitOrder(
     }
     const id = await repo.insertOrder({ ...baseRow, frozen_cash: need });
     const order = await repo.getOrder(id);
-    const r = await tryMatch(repo, market, order as OrderRow);
+    const r = await tryMatch(repo, market, order as OrderRow, now);
     return { order: (await repo.getOrder(id)) as OrderRow, matched: r.matched, trade: r.trade };
   }
 
   // 卖出：校验可卖数量（available - frozen）并冻结
+  // 惰性日切（幂等）：跨日后若 tick 尚未跑到，available_qty 还没解锁，
+  // 用户点「卖出」会直接被误拒为「可卖数量不足」；这里先日切一次再判可卖。
+  await settlePositions(repo, input.accountId, beijingDateKey(now));
   const pos = await repo.getPosition(input.accountId, input.symbol);
   const sellable = (pos?.available_qty ?? 0) - (pos?.frozen_qty ?? 0);
   if (!pos || sellable < input.quantity) {
@@ -849,7 +986,7 @@ export async function submitOrder(
     baseRow,
   );
   const order = await repo.getOrder(id);
-  const r = await tryMatch(repo, market, order as OrderRow);
+  const r = await tryMatch(repo, market, order as OrderRow, now);
   return { order: (await repo.getOrder(id)) as OrderRow, matched: r.matched, trade: r.trade };
 }
 
@@ -871,7 +1008,7 @@ export async function runTick(
   for (const o of open) {
     const fresh = await repo.getOrder(o.id);
     if (!fresh) continue;
-    const r = await tryMatch(repo, market, fresh);
+    const r = await tryMatch(repo, market, fresh, now);
     if (r.matched) {
       matchedCount++;
     }
